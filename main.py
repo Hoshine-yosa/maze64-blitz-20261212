@@ -1,43 +1,99 @@
 import os
 
-# Bitset BFS: the whole maze is one big integer, one bit per cell, with a
-# wall column padded on both sides so left/right shifts cannot wrap a row.
-# Each BFS layer is a handful of C-level big-int operations.
-# Row bytes -> bits: '.'/'S'/'E' become '1', '#' becomes '0', and the row
-# parses as binary directly, so the rightmost cell is the low bit of its
-# row slice (a mirrored maze has the same distances; S/E are mirrored too).
+# Bitset BFS: the whole maze is one big integer, one bit per cell, so each
+# BFS layer is a handful of C-level big-int shifts and ANDs.
+#
+# Parsing a maze is also one C-level pass. The maze's raw bytes (rows joined
+# by LF) are translated so open cells ('.', 'S', 'E') become '1' and walls
+# and LFs become '0', then reversed and parsed as a binary integer. In the
+# reversed string the byte at region offset j lands on bit j, so a cell's
+# bit index is exactly its byte offset in the region: row * (cols + 1) +
+# col, where the LF at each row's end is a permanently-zero pad column.
+# That single pad column stops left/right shifts wrapping a row: shifting
+# right from column 0 lands on the previous row's pad bit, and shifting
+# left from the last column lands on this row's pad bit, and both are 0 in
+# the open-cell mask. S and E bit indices are just their byte offsets.
 TABLE = bytes(49 if c in b".SE" else 48 for c in range(256))
+
+# Lazily built byte -> its 8 bits as bytes, for the per-cell fallback below.
+# Building it costs a fraction of a millisecond, so mazes that never switch
+# never pay for it.
+_BYTE_BITS = None
+
+
+def _per_cell_bfs(unvisited, cells, goal, width, rows, dist):
+    """Finish a BFS cell by cell from `cells` (all at distance `dist`).
+
+    `unvisited` is the open-cell bitmask with visited cells cleared; `goal`
+    and `cells` are bit indices into it. Returns the goal distance or -1.
+    """
+    global _BYTE_BITS
+    if _BYTE_BITS is None:
+        _BYTE_BITS = [bytes((b >> i) & 1 for i in range(8)) for b in range(256)]
+    # Expand the bitmask to one byte per cell. A width of zero bytes padded
+    # on both ends (indices shifted by width) makes every neighbour lookup
+    # land inside the array, so the inner loop needs no bounds checks: the
+    # pad column and the padded rows are all zero, i.e. walls.
+    nbytes = (rows * width + 7) // 8
+    open_arr = bytearray(width)
+    open_arr += b"".join(
+        _BYTE_BITS[b] for b in unvisited.to_bytes(nbytes, "little")
+    )
+    open_arr += bytes(width)
+    goal += width
+    cur = [idx + width for idx in cells]
+    for idx in cur:
+        open_arr[idx] = 0
+    while cur:
+        nxt = []
+        append = nxt.append
+        dist += 1
+        for idx in cur:
+            nb = idx - 1
+            if open_arr[nb]:
+                if nb == goal:
+                    return dist
+                open_arr[nb] = 0
+                append(nb)
+            nb = idx + 1
+            if open_arr[nb]:
+                if nb == goal:
+                    return dist
+                open_arr[nb] = 0
+                append(nb)
+            nb = idx - width
+            if open_arr[nb]:
+                if nb == goal:
+                    return dist
+                open_arr[nb] = 0
+                append(nb)
+            nb = idx + width
+            if open_arr[nb]:
+                if nb == goal:
+                    return dist
+                open_arr[nb] = 0
+                append(nb)
+        cur = nxt
+    return -1
 
 
 def solve(data):
-    lines = data.split(b"\n")
-    total = int(lines[0])
-    pos = 1
+    find = data.find
+    nl = find(b"\n")
+    total = int(data[:nl])
+    pos = nl + 1
     answers = []
     for _ in range(total):
-        head = lines[pos].split()
-        rows = int(head[0])
-        cols = int(head[1])
-        pos += 1
-        width = cols + 2
-        open_bits = 0
-        start = -1
-        goal = -1
-        shift = 1
-        for _row in range(rows):
-            line = lines[pos]
-            pos += 1
-            open_bits |= int(line.translate(TABLE), 2) << shift
-            if start < 0:
-                p = line.find(b"S")
-                if p >= 0:
-                    start = shift + cols - 1 - p
-            if goal < 0:
-                p = line.find(b"E")
-                if p >= 0:
-                    goal = shift + cols - 1 - p
-            shift += width
-        frontier = 1 << start
+        nl = find(b"\n", pos)
+        space = find(b" ", pos, nl)
+        rows = int(data[pos:space])
+        cols = int(data[space + 1:nl])
+        start = nl + 1
+        width = cols + 1
+        end = start + rows * width
+        open_bits = int(data[start:end].translate(TABLE)[::-1], 2)
+        goal = find(b"E", start, end) - start
+        frontier = 1 << (find(b"S", start, end) - start)
         goal_bit = 1 << goal
         unvisited = open_bits ^ frontier
         dist = 0
@@ -54,7 +110,33 @@ def solve(data):
                 found = dist
                 break
             unvisited ^= frontier
+            # A bitset layer costs the same however few cells are in the
+            # frontier, so a long thin corridor (frontier of a cell or two
+            # for thousands of layers) is far cheaper cell by cell. Check
+            # occasionally: if the frontier is tiny and even the Manhattan
+            # distance to the goal says many layers remain, switch. The
+            # check itself is one AND per layer plus a rare bit_count.
+            if dist & 127 == 0 and frontier and frontier.bit_count() <= 8:
+                goal_row, goal_col = divmod(goal, width)
+                cells = []
+                nearest = rows + cols
+                rest = frontier
+                while rest:
+                    low = rest & -rest
+                    idx = low.bit_length() - 1
+                    cells.append(idx)
+                    rest ^= low
+                    row, col = divmod(idx, width)
+                    apart = abs(row - goal_row) + abs(col - goal_col)
+                    if apart < nearest:
+                        nearest = apart
+                if nearest > 160:
+                    found = _per_cell_bfs(
+                        unvisited, cells, goal, width, rows, dist
+                    )
+                    break
         answers.append(str(found))
+        pos = end
     return "\n".join(answers) + "\n"
 
 
